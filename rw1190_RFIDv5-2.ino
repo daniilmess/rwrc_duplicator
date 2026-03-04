@@ -43,6 +43,9 @@ extern uint8_t BigNumbers[];
 #define rfidUsePWD 0        // ключ использует пароль для изменения
 #define rfidPWD 123456      // пароль для ключа
 #define rfidBitRate 2       // Скорость обмена с rfid в kbps
+#define EEPROM_KEYS_START 2 // адрес начала данных ключей в EEPROM
+#define KEY_RECORD_SIZE 16  // 8 байт UID + 8 байт имени = 16 байт на ключ
+#define DEFAULT_KEY_NAME "ROM" // имя по умолчанию для сканированных ключей
 
 // Контакты
 #define iButtonPin A3      // Линия data ibutton
@@ -69,6 +72,7 @@ byte EEPROM_key_count;                    // количество ключей 0
 byte EEPROM_key_index = 0;                // 1..EEPROM_key_count номер последнего записанного в EEPROM ключа
 byte addr[8];                             // временный буфер
 byte keyID[8];                            // ID ключа для записи
+char keyName[8] = {0};                    // имя текущего ключа (из EEPROM)
 byte rfidData[5];                         // значащие данные frid em-marine
 byte halfT;                               // полупериод для метаком
 bool statOk = false;                      // статус успешной операции, чтобы запись или очистка не проиходила по кругу
@@ -78,12 +82,33 @@ emkeyType keyType;
 enum emMode {md_empty, md_read, md_write, md_threeMode};               // режим работы копировальщика
 emMode copierMode = md_empty;
 
+struct HardcodedKey {
+  byte uid[8];
+  char name[8];  // имя ключа (8 байт)
+  emkeyType type;
+};
+
+const HardcodedKey hardcodedKeys[] PROGMEM = {
+  {{0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF}, "home78", keyDallas},
+  {{0xFF, 0xA9, 0x8A, 0xA4, 0x87, 0x78, 0x98, 0x6A}, "emarine", keyEM_Marine},
+  {{0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48}, "mifare ", keyMifare}
+};
+const byte hardcodedKeyCount = sizeof(hardcodedKeys) / sizeof(HardcodedKey);
+
 void OLED_printKey(byte buf[8], byte msgType = 0) {
   String st;
   switch (msgType) {
-    case 0: st = "KEY " + String(EEPROM_key_index) + "/" + String(EEPROM_key_count) + " in ROM"; break;
+    case 0: st = "KEY " + String(EEPROM_key_index) + "/" + String(EEPROM_key_count) + " " + String(keyName); break;
     case 1: st = "Hold the Btn to save";  break;
-    case 3: st = "KEY " + String(indxKeyInROM(buf)) + " exists in ROM";  break;
+    case 3: {
+      byte idx = indxKeyInROM(buf);
+      char existName[8];
+      int nameAddress = EEPROM_KEYS_START + (int)(idx - 1) * KEY_RECORD_SIZE + 8;
+      for (byte i = 0; i < 7; i++) existName[i] = (char)EEPROM.read(nameAddress + i);
+      existName[7] = '\0';
+      st = "KEY " + String(idx) + " exists as " + String(existName);
+      break;
+    }
   }
   myOLED.clrScr();
   myOLED.print(st, 0, 0);
@@ -138,7 +163,9 @@ void setup() {
   SPI.begin(); // Инициализируем SPI интерфейс
   rfid.PCD_Init(); // Инициализируем MFRC522
 
-  if (!digitalRead(BtnPin)) {      // Если зажать кнопку при включении то очистится EEPROM
+  maxKeyCount = (EEPROM.length() - EEPROM_KEYS_START) / KEY_RECORD_SIZE; if (maxKeyCount > 20) maxKeyCount = 20;
+
+  if (!digitalRead(BtnPin)) {      // Если зажать кнопку при включении то очистится EEPROM и загрузятся хардкорные ключи
     digitalWrite(R_Led, HIGH);
     for (int i = 0 ; i < EEPROM.length() ; i++) {
       EEPROM.write(i, 0);
@@ -146,11 +173,16 @@ void setup() {
     Serial.print(F("EEPROM cleared"));
     delay(100);
     clearLed();
+    loadHardcodedKeys();
+    Serial.println(F(", hardcoded keys loaded"));
   }
   
   EEPROM_key_count = EEPROM[0];
-  maxKeyCount = EEPROM.length() / 8 - 1; if (maxKeyCount > 20) maxKeyCount = 20;
   if (EEPROM_key_count > maxKeyCount) EEPROM_key_count = 0;
+  if (EEPROM_key_count == 0) {
+    loadHardcodedKeys();
+    EEPROM_key_count = EEPROM[0];
+  }
   if (EEPROM_key_count != 0 ) {
     EEPROM_key_index = EEPROM[1];
     Serial.print(F("Read key code from EEPROM: "));
@@ -184,10 +216,26 @@ void clearLed() {
   digitalWrite(B_Led, LOW);
 }
 
+void loadHardcodedKeys() {
+  HardcodedKey hk;
+  byte count = min(hardcodedKeyCount, maxKeyCount);
+  for (byte i = 0; i < count; i++) {
+    memcpy_P(&hk, &hardcodedKeys[i], sizeof(HardcodedKey));
+    int addr = EEPROM_KEYS_START + i * KEY_RECORD_SIZE;
+    for (byte j = 0; j < 8; j++) EEPROM.update(addr + j, hk.uid[j]);
+    for (byte j = 0; j < 8; j++) EEPROM.update(addr + 8 + j, (byte)hk.name[j]);
+  }
+  EEPROM_key_count = count;
+  EEPROM_key_index = 1;
+  EEPROM.update(0, EEPROM_key_count);
+  EEPROM.update(1, EEPROM_key_index);
+}
+
 byte indxKeyInROM(byte buf[]) { //возвращает индекс или ноль если нет в ROM
   byte buf1[8]; bool eq = true;
   for (byte j = 1; j <= EEPROM_key_count; j++) { // ищем ключ в eeprom.
-    EEPROM.get(j * sizeof(buf1), buf1);
+    int address = EEPROM_KEYS_START + (int)(j - 1) * KEY_RECORD_SIZE;
+    EEPROM.get(address, buf1);
     for (byte i = 0; i < 8; i++)
       if (buf1[i] != buf[i]) {
         eq = false;
@@ -200,7 +248,7 @@ byte indxKeyInROM(byte buf[]) { //возвращает индекс или но�
 }
 
 bool EPPROM_AddKey(byte buf[]) {
-  byte buf1[8]; byte indx;
+  byte indx;
   indx = indxKeyInROM(buf);                 // ищем ключ в eeprom. Если находим, то не делаем запись, а индекс переводим в него
   if ( indx != 0) {
     EEPROM_key_index = indx;
@@ -213,23 +261,26 @@ bool EPPROM_AddKey(byte buf[]) {
   if (EEPROM_key_index > EEPROM_key_count) EEPROM_key_index = 1;
   Serial.println(F("Adding to EEPROM"));
   for (byte i = 0; i < 8; i++) {
-    buf1[i] = buf[i];
     Serial.print(buf[i], HEX); Serial.print(F(":"));
   }
   Serial.println();
-  EEPROM.put(EEPROM_key_index * sizeof(buf1), buf1);
+  int address = EEPROM_KEYS_START + (int)(EEPROM_key_index - 1) * KEY_RECORD_SIZE;
+  for (byte i = 0; i < 8; i++) EEPROM.update(address + i, buf[i]);
+  // сохраняем имя по умолчанию для сканированных ключей
+  const char romName[8] = DEFAULT_KEY_NAME;
+  for (byte i = 0; i < 8; i++) EEPROM.update(address + 8 + i, (byte)romName[i]);
   EEPROM.update(0, EEPROM_key_count);
   EEPROM.update(1, EEPROM_key_index);
   return true;
 }
 
 void EEPROM_get_key(byte EEPROM_key_index1, byte buf[8]) {
-  byte buf1[8];
-  int address = EEPROM_key_index1 * sizeof(buf1);
-  if (address > EEPROM.length()) return;
-  EEPROM.get(address, buf1);
-  for (byte i = 0; i < 8; i++) buf[i] = buf1[i];
-  keyType = getKeyType(buf1);
+  int address = EEPROM_KEYS_START + (int)(EEPROM_key_index1 - 1) * KEY_RECORD_SIZE;
+  if (address + KEY_RECORD_SIZE > EEPROM.length()) return;
+  for (byte i = 0; i < 8; i++) buf[i] = EEPROM.read(address + i);
+  for (byte i = 0; i < 8; i++) keyName[i] = (char)EEPROM.read(address + 8 + i);
+  keyName[7] = '\0';
+  keyType = getKeyType(buf);
 }
 
 emkeyType getKeyType(byte* buf) {                      // Определение типа ключа
